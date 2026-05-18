@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/rand"
 	"net/http"
 	"net/url"
 	"os"
@@ -20,14 +21,6 @@ import (
 	"sync/atomic"
 	"time"
 )
-
-var verbose bool
-
-func debugf(format string, args ...any) {
-	if verbose {
-		fmt.Fprintf(os.Stderr, format, args...)
-	}
-}
 
 type Duration time.Duration
 
@@ -44,6 +37,7 @@ type Config struct {
 	WriteEvery         Duration `json:"write_every"`
 	Warmup             Duration `json:"warmup"`
 	HTTPTimeout        Duration `json:"http_timeout"`
+	FragmentJitter     Duration `json:"fragment_jitter"`
 	OutputRoot         string   `json:"output_root"`
 	SSEPath            string   `json:"sse_path"`
 	HighFragmentPath   string   `json:"high_fragment_path"`
@@ -344,7 +338,9 @@ func writeTweet(ctx context.Context, cfg RuntimeConfig, client *http.Client, st 
 
 	if err != nil {
 		st.writeErrors.Add(1)
-		debugf("write request error: %v\n", err)
+		if ctx.Err() == nil {
+			fmt.Fprintf(os.Stderr, "write request error: %v\n", err)
+		}
 		return
 	}
 	defer res.Body.Close()
@@ -352,7 +348,7 @@ func writeTweet(ctx context.Context, cfg RuntimeConfig, client *http.Client, st 
 	bodyBytes, _ := io.ReadAll(io.LimitReader(res.Body, 1024))
 	if !acceptableWriteStatus(res.StatusCode) {
 		st.writeErrors.Add(1)
-		debugf("write failed: status=%d body=%q\n", res.StatusCode, string(bodyBytes))
+		fmt.Fprintf(os.Stderr, "write failed: status=%d body=%q\n", res.StatusCode, string(bodyBytes))
 	}
 }
 
@@ -402,7 +398,7 @@ func fetchFragment(ctx context.Context, cfg RuntimeConfig, client *http.Client, 
 	if err != nil {
 		st.fragmentErrors.Add(1)
 		if ctx.Err() == nil {
-			debugf("fragment request error: %v\n", err)
+			fmt.Fprintf(os.Stderr, "fragment request error: %v\n", err)
 		}
 		return
 	}
@@ -411,7 +407,7 @@ func fetchFragment(ctx context.Context, cfg RuntimeConfig, client *http.Client, 
 	n, _ := io.Copy(io.Discard, res.Body)
 	if res.StatusCode < 200 || res.StatusCode >= 300 || n == 0 {
 		st.fragmentErrors.Add(1)
-		debugf("fragment failed: status=%d bytes=%d\n", res.StatusCode, n)
+		fmt.Fprintf(os.Stderr, "fragment failed: status=%d bytes=%d\n", res.StatusCode, n)
 	}
 }
 
@@ -433,8 +429,22 @@ func readSSE(ctx context.Context, cfg RuntimeConfig, normalClient *http.Client, 
 		if line == "" {
 			if hadEvent {
 				st.sseEvents.Add(1)
+
 				wg.Add(1)
-				go fetchFragment(ctx, cfg, normalClient, st, user, wg)
+				go func(u int) {
+					// Apply realistic jitter to avoid TCP SYN floods
+					if cfg.FragmentJitter > 0 {
+						jitter := time.Duration(rand.Int63n(int64(cfg.FragmentJitter)))
+						select {
+						case <-time.After(jitter):
+						case <-ctx.Done():
+							wg.Done()
+							return
+						}
+					}
+					fetchFragment(ctx, cfg, normalClient, st, u, wg)
+				}(user)
+
 				hadEvent = false
 			}
 			continue
@@ -451,13 +461,12 @@ func readSSE(ctx context.Context, cfg RuntimeConfig, normalClient *http.Client, 
 
 	if err := scanner.Err(); err != nil && ctx.Err() == nil {
 		st.sseErrors.Add(1)
-		debugf("sse scanner error: %v\n", err)
+		fmt.Fprintf(os.Stderr, "sse scanner error: %v\n", err)
 	}
 }
 
 func sseLoop(ctx context.Context, cfg RuntimeConfig, streamClient, normalClient *http.Client, st *RoundStats, user int, wg *sync.WaitGroup) {
 	defer wg.Done()
-
 	for {
 		select {
 		case <-ctx.Done():
@@ -483,7 +492,7 @@ func sseLoop(ctx context.Context, cfg RuntimeConfig, streamClient, normalClient 
 		if err != nil {
 			if ctx.Err() == nil {
 				st.sseErrors.Add(1)
-				debugf("sse connect error: %v\n", err)
+				fmt.Fprintf(os.Stderr, "sse connect error: %v\n", err)
 				time.Sleep(250 * time.Millisecond)
 				continue
 			}
@@ -495,7 +504,7 @@ func sseLoop(ctx context.Context, cfg RuntimeConfig, streamClient, normalClient 
 			msg, _ := io.ReadAll(io.LimitReader(res.Body, 512))
 			res.Body.Close()
 			if ctx.Err() == nil {
-				debugf("sse connect failed: status=%d body=%q\n", res.StatusCode, string(msg))
+				fmt.Fprintf(os.Stderr, "sse connect failed: status=%d body=%q\n", res.StatusCode, string(msg))
 				time.Sleep(250 * time.Millisecond)
 			}
 			continue
@@ -504,7 +513,7 @@ func sseLoop(ctx context.Context, cfg RuntimeConfig, streamClient, normalClient 
 		ct := strings.ToLower(res.Header.Get("content-type"))
 		if !strings.Contains(ct, "text/event-stream") {
 			st.sseErrors.Add(1)
-			debugf("sse suspicious content-type: %q\n", ct)
+			fmt.Fprintf(os.Stderr, "sse suspicious content-type: %q\n", ct)
 		}
 
 		st.sseConnects.Add(1)
@@ -547,15 +556,13 @@ func runRound(cfg RuntimeConfig, mode string, users int) Result {
 	}
 
 	<-ctx.Done()
+
 	wg.Wait()
 
 	return st.result(cfg)
 }
 
 func printConfig(cfg RuntimeConfig, outDir string) {
-	if !verbose {
-		return
-	}
 	fmt.Println("Gesso Microblog Live Load Report")
 	fmt.Println("================================")
 	fmt.Printf("Base URL:              %s\n", cfg.BaseURL)
@@ -564,6 +571,7 @@ func printConfig(cfg RuntimeConfig, outDir string) {
 	fmt.Printf("Writers:               %d\n", cfg.Writers)
 	fmt.Printf("Write every:           %s\n", time.Duration(cfg.WriteEvery))
 	fmt.Printf("Warmup:                %s\n", time.Duration(cfg.Warmup))
+	fmt.Printf("Fragment jitter:       %s\n", time.Duration(cfg.FragmentJitter))
 	fmt.Printf("SSE path:              %s\n", cfg.SSEPath)
 	fmt.Printf("High fragment:         %s\n", cfg.HighFragmentPath)
 	fmt.Printf("Low fragment:          %s\n", cfg.LowFragmentPath)
@@ -691,44 +699,6 @@ func writeResults(outDir string, cfg RuntimeConfig, results []Result) error {
 	return w.Error()
 }
 
-func copyFile(src, dst string) error {
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-
-	out, err := os.Create(dst)
-	if err != nil {
-		return err
-	}
-	defer out.Close()
-
-	if _, err := io.Copy(out, in); err != nil {
-		return err
-	}
-	return out.Sync()
-}
-
-func writeLatest(outputRoot, outDir string) error {
-	latestDir := filepath.Join(outputRoot, "latest")
-
-	if err := os.RemoveAll(latestDir); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(latestDir, 0755); err != nil {
-		return err
-	}
-
-	for _, name := range []string{"config.json", "summary.json", "summary.csv"} {
-		if err := copyFile(filepath.Join(outDir, name), filepath.Join(latestDir, name)); err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
 func main() {
 	var cfg RuntimeConfig
 
@@ -740,6 +710,7 @@ func main() {
 	flag.DurationVar((*time.Duration)(&cfg.WriteEvery), "write-every", time.Second, "write interval per writer")
 	flag.DurationVar((*time.Duration)(&cfg.Warmup), "warmup", 2*time.Second, "SSE warmup before writes")
 	flag.DurationVar((*time.Duration)(&cfg.HTTPTimeout), "http-timeout", 20*time.Second, "HTTP timeout for writes/fragments")
+	flag.DurationVar((*time.Duration)(&cfg.FragmentJitter), "fragment-jitter", 500*time.Millisecond, "random jitter applied before fetching fragments")
 	flag.StringVar(&cfg.OutputRoot, "output-root", "load-results", "output root")
 
 	flag.StringVar(&cfg.SSEPath, "sse-path", "/api/microblog/dev/load/stream", "SSE route")
@@ -753,7 +724,6 @@ func main() {
 	flag.Float64Var(&cfg.FailFragErrorRate, "fail-fragment-error-rate", 0.10, "fail a round when fragment error rate exceeds this")
 	flag.BoolVar(&cfg.RequireSSEEvents, "require-sse-events", true, "fail if writes happen but no SSE events are observed")
 	flag.BoolVar(&cfg.RequireFragments, "require-fragments", true, "fail if SSE events happen but no fragments are fetched")
-	flag.BoolVar(&verbose, "verbose", false, "print per-request debug output and run configuration")
 
 	flag.Parse()
 
@@ -788,13 +758,19 @@ func main() {
 		os.Exit(2)
 	}
 
-	if err := writeLatest(cfg.OutputRoot, outDir); err != nil {
-		fmt.Fprintln(os.Stderr, "failed writing latest results:", err)
-		os.Exit(2)
-	}
-
 	fmt.Println("\nWrote results to:", outDir)
-	fmt.Println("Latest results at:", filepath.Join(cfg.OutputRoot, "latest"))
+
+	// --- Create or update the "latest" symlink ---
+	latestDir := filepath.Join(cfg.OutputRoot, "latest")
+	os.RemoveAll(latestDir)
+
+	targetDir := filepath.Base(outDir)
+	if err := os.Symlink(targetDir, latestDir); err != nil {
+		fmt.Fprintf(os.Stderr, "Warning: could not update 'latest' symlink: %v\n", err)
+	} else {
+		fmt.Println("Updated 'latest' symlink to point to:", targetDir)
+	}
+	// ---------------------------------------------
 
 	if anyFail {
 		os.Exit(1)
