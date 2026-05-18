@@ -21,6 +21,14 @@ import (
 	"time"
 )
 
+var verbose bool
+
+func debugf(format string, args ...any) {
+	if verbose {
+		fmt.Fprintf(os.Stderr, format, args...)
+	}
+}
+
 type Duration time.Duration
 
 func (d Duration) MarshalJSON() ([]byte, error) {
@@ -255,7 +263,7 @@ func addQueryParam(path, k, v string) string {
 }
 
 func addHeaders(req *http.Request, cfg RuntimeConfig, user int, mode string) {
-	req.Header.Set("User-Agent", "gesso-microblog-live-report/0.4")
+	req.Header.Set("User-Agent", "gesso-microblog-live-report/0.5")
 	req.Header.Set("Accept", "text/html, application/xhtml+xml")
 	req.Header.Set("HX-Request", "true")
 	req.Header.Set("X-Load-User", loadUserID(user))
@@ -302,7 +310,6 @@ func sseHTTPClient() *http.Client {
 }
 
 func writeTweet(ctx context.Context, cfg RuntimeConfig, client *http.Client, st *RoundStats, writer int) {
-	// Fallback to 1 to prevent division by zero
 	userCount := st.users
 	if userCount < 1 {
 		userCount = 1
@@ -337,7 +344,7 @@ func writeTweet(ctx context.Context, cfg RuntimeConfig, client *http.Client, st 
 
 	if err != nil {
 		st.writeErrors.Add(1)
-		fmt.Fprintf(os.Stderr, "write request error: %v\n", err)
+		debugf("write request error: %v\n", err)
 		return
 	}
 	defer res.Body.Close()
@@ -345,7 +352,7 @@ func writeTweet(ctx context.Context, cfg RuntimeConfig, client *http.Client, st 
 	bodyBytes, _ := io.ReadAll(io.LimitReader(res.Body, 1024))
 	if !acceptableWriteStatus(res.StatusCode) {
 		st.writeErrors.Add(1)
-		fmt.Fprintf(os.Stderr, "write failed: status=%d body=%q\n", res.StatusCode, string(bodyBytes))
+		debugf("write failed: status=%d body=%q\n", res.StatusCode, string(bodyBytes))
 	}
 }
 
@@ -394,9 +401,8 @@ func fetchFragment(ctx context.Context, cfg RuntimeConfig, client *http.Client, 
 
 	if err != nil {
 		st.fragmentErrors.Add(1)
-		// Only log if it wasn't just a context cancellation
 		if ctx.Err() == nil {
-			fmt.Fprintf(os.Stderr, "fragment request error: %v\n", err)
+			debugf("fragment request error: %v\n", err)
 		}
 		return
 	}
@@ -405,7 +411,7 @@ func fetchFragment(ctx context.Context, cfg RuntimeConfig, client *http.Client, 
 	n, _ := io.Copy(io.Discard, res.Body)
 	if res.StatusCode < 200 || res.StatusCode >= 300 || n == 0 {
 		st.fragmentErrors.Add(1)
-		fmt.Fprintf(os.Stderr, "fragment failed: status=%d bytes=%d\n", res.StatusCode, n)
+		debugf("fragment failed: status=%d bytes=%d\n", res.StatusCode, n)
 	}
 }
 
@@ -427,8 +433,6 @@ func readSSE(ctx context.Context, cfg RuntimeConfig, normalClient *http.Client, 
 		if line == "" {
 			if hadEvent {
 				st.sseEvents.Add(1)
-				// CRITICAL FIX: Run fragment fetches asynchronously!
-				// A real browser does not block the SSE socket to make an AJAX request.
 				wg.Add(1)
 				go fetchFragment(ctx, cfg, normalClient, st, user, wg)
 				hadEvent = false
@@ -447,12 +451,13 @@ func readSSE(ctx context.Context, cfg RuntimeConfig, normalClient *http.Client, 
 
 	if err := scanner.Err(); err != nil && ctx.Err() == nil {
 		st.sseErrors.Add(1)
-		fmt.Fprintf(os.Stderr, "sse scanner error: %v\n", err)
+		debugf("sse scanner error: %v\n", err)
 	}
 }
 
 func sseLoop(ctx context.Context, cfg RuntimeConfig, streamClient, normalClient *http.Client, st *RoundStats, user int, wg *sync.WaitGroup) {
 	defer wg.Done()
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -478,7 +483,7 @@ func sseLoop(ctx context.Context, cfg RuntimeConfig, streamClient, normalClient 
 		if err != nil {
 			if ctx.Err() == nil {
 				st.sseErrors.Add(1)
-				fmt.Fprintf(os.Stderr, "sse connect error: %v\n", err)
+				debugf("sse connect error: %v\n", err)
 				time.Sleep(250 * time.Millisecond)
 				continue
 			}
@@ -490,7 +495,7 @@ func sseLoop(ctx context.Context, cfg RuntimeConfig, streamClient, normalClient 
 			msg, _ := io.ReadAll(io.LimitReader(res.Body, 512))
 			res.Body.Close()
 			if ctx.Err() == nil {
-				fmt.Fprintf(os.Stderr, "sse connect failed: status=%d body=%q\n", res.StatusCode, string(msg))
+				debugf("sse connect failed: status=%d body=%q\n", res.StatusCode, string(msg))
 				time.Sleep(250 * time.Millisecond)
 			}
 			continue
@@ -499,7 +504,7 @@ func sseLoop(ctx context.Context, cfg RuntimeConfig, streamClient, normalClient 
 		ct := strings.ToLower(res.Header.Get("content-type"))
 		if !strings.Contains(ct, "text/event-stream") {
 			st.sseErrors.Add(1)
-			fmt.Fprintf(os.Stderr, "sse suspicious content-type: %q\n", ct)
+			debugf("sse suspicious content-type: %q\n", ct)
 		}
 
 		st.sseConnects.Add(1)
@@ -542,14 +547,15 @@ func runRound(cfg RuntimeConfig, mode string, users int) Result {
 	}
 
 	<-ctx.Done()
-
-	// Wait for all in-flight HTTP requests to drain properly after timeout
 	wg.Wait()
 
 	return st.result(cfg)
 }
 
 func printConfig(cfg RuntimeConfig, outDir string) {
+	if !verbose {
+		return
+	}
 	fmt.Println("Gesso Microblog Live Load Report")
 	fmt.Println("================================")
 	fmt.Printf("Base URL:              %s\n", cfg.BaseURL)
@@ -685,6 +691,44 @@ func writeResults(outDir string, cfg RuntimeConfig, results []Result) error {
 	return w.Error()
 }
 
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	out, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+
+	if _, err := io.Copy(out, in); err != nil {
+		return err
+	}
+	return out.Sync()
+}
+
+func writeLatest(outputRoot, outDir string) error {
+	latestDir := filepath.Join(outputRoot, "latest")
+
+	if err := os.RemoveAll(latestDir); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(latestDir, 0755); err != nil {
+		return err
+	}
+
+	for _, name := range []string{"config.json", "summary.json", "summary.csv"} {
+		if err := copyFile(filepath.Join(outDir, name), filepath.Join(latestDir, name)); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
 func main() {
 	var cfg RuntimeConfig
 
@@ -709,6 +753,7 @@ func main() {
 	flag.Float64Var(&cfg.FailFragErrorRate, "fail-fragment-error-rate", 0.10, "fail a round when fragment error rate exceeds this")
 	flag.BoolVar(&cfg.RequireSSEEvents, "require-sse-events", true, "fail if writes happen but no SSE events are observed")
 	flag.BoolVar(&cfg.RequireFragments, "require-fragments", true, "fail if SSE events happen but no fragments are fetched")
+	flag.BoolVar(&verbose, "verbose", false, "print per-request debug output and run configuration")
 
 	flag.Parse()
 
@@ -743,7 +788,13 @@ func main() {
 		os.Exit(2)
 	}
 
+	if err := writeLatest(cfg.OutputRoot, outDir); err != nil {
+		fmt.Fprintln(os.Stderr, "failed writing latest results:", err)
+		os.Exit(2)
+	}
+
 	fmt.Println("\nWrote results to:", outDir)
+	fmt.Println("Latest results at:", filepath.Join(cfg.OutputRoot, "latest"))
 
 	if anyFail {
 		os.Exit(1)
