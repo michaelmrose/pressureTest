@@ -1,0 +1,3 @@
+{:tasks
+ {build
+  (shell "go build -o microblog_live_report microblog_live_report.go  ")}}
