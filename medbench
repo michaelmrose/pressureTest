@@ -12,7 +12,7 @@
 -fragment-ttl-ms 750 \
 -fragment-jitter 500ms \
 -warmup 30s \
--duration 2m \
+-duration 5m \
 -drain 30s \
 -http-timeout 30s \
 -fetch-fragments=true
