@@ -1,0 +1,18 @@
+#!/bin/fish
+./livebench -mode mixed \
+-stores 1000 \
+-helpers-per-store 10 \
+-max-active-customers-per-store 20 \
+-max-open-tasks-per-store 100 \
+-customer-arrival-every 10s \
+-customer-request-delay 0.5s \
+-helper-take-every 10s \
+-helper-disposition-every 30s \
+-customer-dispose-retention-ms 10000 \
+-fragment-ttl-ms 750 \
+-fragment-jitter 500ms \
+-warmup 30s \
+-duration 2m \
+-drain 30s \
+-http-timeout 30s \
+-fetch-fragments=true
