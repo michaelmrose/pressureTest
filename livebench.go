@@ -131,142 +131,6 @@ type ActionResponse struct {
 	ExpectedEvents int64  `json:"expected-events"`
 }
 
-type ConnectionStats struct {
-	attempted atomic.Int64
-	open      atomic.Int64
-	errors    atomic.Int64
-}
-
-func (s *ConnectionStats) snapshot() ConnectionSnapshot {
-	attempted := s.attempted.Load()
-	errs := s.errors.Load()
-	return ConnectionSnapshot{
-		Attempted: attempted,
-		Open:      s.open.Load(),
-		Errors:    errs,
-		ErrorRate: rate(errs, attempted),
-	}
-}
-
-type ConnectionSnapshot struct {
-	Attempted int64   `json:"attempted"`
-	Open      int64   `json:"open"`
-	Errors    int64   `json:"errors"`
-	ErrorRate float64 `json:"error_rate"`
-}
-
-type StreamRoleCounters struct {
-	HelperPersonal ConnectionStats
-	HelperQueue    ConnectionStats
-	Customer       ConnectionStats
-	Unknown        ConnectionStats
-}
-
-func streamKind(spec StreamSpec) string {
-	switch spec.Role {
-	case "helper":
-		if spec.WatchQueue {
-			return "helper-queue"
-		}
-		return "helper-personal"
-	case "customer":
-		return "customer"
-	default:
-		return "unknown"
-	}
-}
-
-func (s *StreamRoleCounters) forSpec(spec StreamSpec) *ConnectionStats {
-	switch streamKind(spec) {
-	case "helper-personal":
-		return &s.HelperPersonal
-	case "helper-queue":
-		return &s.HelperQueue
-	case "customer":
-		return &s.Customer
-	default:
-		return &s.Unknown
-	}
-}
-
-func (s *StreamRoleCounters) snapshot() map[string]ConnectionSnapshot {
-	out := map[string]ConnectionSnapshot{
-		"helper-personal": s.HelperPersonal.snapshot(),
-		"helper-queue":    s.HelperQueue.snapshot(),
-		"customer":        s.Customer.snapshot(),
-	}
-	unknown := s.Unknown.snapshot()
-	if unknown.Attempted > 0 || unknown.Open > 0 || unknown.Errors > 0 {
-		out["unknown"] = unknown
-	}
-	return out
-}
-
-type SSEEventCounters struct {
-	HelperPersonal atomic.Int64
-	HelperQueue    atomic.Int64
-	Customer       atomic.Int64
-	Unknown        atomic.Int64
-}
-
-func (s *SSEEventCounters) add(spec StreamSpec, n int64) {
-	switch streamKind(spec) {
-	case "helper-personal":
-		s.HelperPersonal.Add(n)
-	case "helper-queue":
-		s.HelperQueue.Add(n)
-	case "customer":
-		s.Customer.Add(n)
-	default:
-		s.Unknown.Add(n)
-	}
-}
-
-func (s *SSEEventCounters) snapshot() map[string]int64 {
-	out := map[string]int64{
-		"helper-personal": s.HelperPersonal.Load(),
-		"helper-queue":    s.HelperQueue.Load(),
-		"customer":        s.Customer.Load(),
-	}
-	if unknown := s.Unknown.Load(); unknown > 0 {
-		out["unknown"] = unknown
-	}
-	return out
-}
-
-type FragmentRoleStats struct {
-	HelperPersonal ActionStats
-	HelperQueue    ActionStats
-	Customer       ActionStats
-	Unknown        ActionStats
-}
-
-func (s *FragmentRoleStats) forSpec(spec StreamSpec) *ActionStats {
-	switch streamKind(spec) {
-	case "helper-personal":
-		return &s.HelperPersonal
-	case "helper-queue":
-		return &s.HelperQueue
-	case "customer":
-		return &s.Customer
-	default:
-		return &s.Unknown
-	}
-}
-
-func (s *FragmentRoleStats) snapshot() map[string]ActionSnapshot {
-	out := map[string]ActionSnapshot{
-		"helper-personal": s.HelperPersonal.snapshot(),
-		"helper-queue":    s.HelperQueue.snapshot(),
-		"customer":        s.Customer.snapshot(),
-	}
-	unknown := s.Unknown.snapshot()
-	if unknown.Attempts > 0 || unknown.Successes > 0 || unknown.HTTPErrors > 0 || unknown.NetErrors > 0 || unknown.DecodeErrs > 0 {
-		out["unknown"] = unknown
-	}
-	return out
-}
-
 type ActionStats struct {
 	attempts   atomic.Int64
 	successes  atomic.Int64
@@ -275,9 +139,8 @@ type ActionStats struct {
 	netErrors  atomic.Int64
 	decodeErrs atomic.Int64
 
-	mu      sync.Mutex
-	lat     []time.Duration
-	reasons map[string]int64
+	mu  sync.Mutex
+	lat []time.Duration
 }
 
 func (s *ActionStats) addLatency(d time.Duration) {
@@ -286,77 +149,55 @@ func (s *ActionStats) addLatency(d time.Duration) {
 	s.mu.Unlock()
 }
 
-func (s *ActionStats) addRejectionReason(reason string) {
-	if reason == "" {
-		reason = "unknown"
-	}
-	s.mu.Lock()
-	if s.reasons == nil {
-		s.reasons = make(map[string]int64)
-	}
-	s.reasons[reason]++
-	s.mu.Unlock()
-}
-
 func (s *ActionStats) snapshot() ActionSnapshot {
 	s.mu.Lock()
 	lat := append([]time.Duration(nil), s.lat...)
-	reasons := make(map[string]int64, len(s.reasons))
-	for k, v := range s.reasons {
-		reasons[k] = v
-	}
 	s.mu.Unlock()
 
 	attempts := s.attempts.Load()
 	bad := s.httpErrors.Load() + s.netErrors.Load() + s.decodeErrs.Load()
 
 	return ActionSnapshot{
-		Attempts:         attempts,
-		Successes:        s.successes.Load(),
-		Rejections:       s.rejections.Load(),
-		HTTPErrors:       s.httpErrors.Load(),
-		NetErrors:        s.netErrors.Load(),
-		DecodeErrs:       s.decodeErrs.Load(),
-		ErrorRate:        rate(bad, attempts),
-		AvgMS:            ms(avg(lat)),
-		P50MS:            ms(percentile(lat, 0.50)),
-		P95MS:            ms(percentile(lat, 0.95)),
-		P99MS:            ms(percentile(lat, 0.99)),
-		RejectionReasons: reasons,
+		Attempts:   attempts,
+		Successes:  s.successes.Load(),
+		Rejections: s.rejections.Load(),
+		HTTPErrors: s.httpErrors.Load(),
+		NetErrors:  s.netErrors.Load(),
+		DecodeErrs: s.decodeErrs.Load(),
+		ErrorRate:  rate(bad, attempts),
+		AvgMS:      ms(avg(lat)),
+		P50MS:      ms(percentile(lat, 0.50)),
+		P95MS:      ms(percentile(lat, 0.95)),
+		P99MS:      ms(percentile(lat, 0.99)),
 	}
 }
 
 type ActionSnapshot struct {
-	Attempts         int64            `json:"attempts"`
-	Successes        int64            `json:"successes"`
-	Rejections       int64            `json:"rejections"`
-	HTTPErrors       int64            `json:"http_errors"`
-	NetErrors        int64            `json:"network_errors"`
-	DecodeErrs       int64            `json:"decode_errors"`
-	ErrorRate        float64          `json:"error_rate"`
-	AvgMS            float64          `json:"avg_ms"`
-	P50MS            float64          `json:"p50_ms"`
-	P95MS            float64          `json:"p95_ms"`
-	P99MS            float64          `json:"p99_ms"`
-	RejectionReasons map[string]int64 `json:"rejection_reasons,omitempty"`
+	Attempts   int64   `json:"attempts"`
+	Successes  int64   `json:"successes"`
+	Rejections int64   `json:"rejections"`
+	HTTPErrors int64   `json:"http_errors"`
+	NetErrors  int64   `json:"network_errors"`
+	DecodeErrs int64   `json:"decode_errors"`
+	ErrorRate  float64 `json:"error_rate"`
+	AvgMS      float64 `json:"avg_ms"`
+	P50MS      float64 `json:"p50_ms"`
+	P95MS      float64 `json:"p95_ms"`
+	P99MS      float64 `json:"p99_ms"`
 }
 
 type RunStats struct {
 	connectionsAttempted atomic.Int64
 	connectionsOpen      atomic.Int64
 	connectionErrors     atomic.Int64
-	connectionsByKind    StreamRoleCounters
+	sseEvents            atomic.Int64
+	expectedEvents       atomic.Int64
 
-	sseEvents       atomic.Int64
-	sseEventsByKind SSEEventCounters
-	expectedEvents  atomic.Int64
-
-	arrivals        ActionStats
-	requests        ActionStats
-	takes           ActionStats
-	dispositions    ActionStats
-	fragments       ActionStats
-	fragmentsByKind FragmentRoleStats
+	arrivals     ActionStats
+	requests     ActionStats
+	takes        ActionStats
+	dispositions ActionStats
+	fragments    ActionStats
 }
 
 type Summary struct {
@@ -366,23 +207,20 @@ type Summary struct {
 	MaxActiveCustomersPerStore int    `json:"max_active_customers_per_store"`
 	DeliveryGate               string `json:"delivery_gate"`
 
-	ConnectionsAttempted int64                         `json:"connections_attempted"`
-	ConnectionsOpen      int64                         `json:"connections_open"`
-	ConnectionErrors     int64                         `json:"connection_errors"`
-	ConnectionsByKind    map[string]ConnectionSnapshot `json:"connections_by_kind,omitempty"`
+	ConnectionsAttempted int64 `json:"connections_attempted"`
+	ConnectionsOpen      int64 `json:"connections_open"`
+	ConnectionErrors     int64 `json:"connection_errors"`
 
-	ExpectedSSEEvents         int64            `json:"expected_sse_events"`
-	ActualSSEEvents           int64            `json:"actual_sse_events"`
-	ActualSSEEventsByKind     map[string]int64 `json:"actual_sse_events_by_kind,omitempty"`
-	CoalescedOrRelievedEvents int64            `json:"coalesced_or_relieved_events"`
-	EventDeliveryRatio        float64          `json:"event_delivery_ratio"`
+	ExpectedSSEEvents         int64   `json:"expected_sse_events"`
+	ActualSSEEvents           int64   `json:"actual_sse_events"`
+	CoalescedOrRelievedEvents int64   `json:"coalesced_or_relieved_events"`
+	EventDeliveryRatio        float64 `json:"event_delivery_ratio"`
 
-	Arrivals        ActionSnapshot            `json:"arrivals"`
-	Requests        ActionSnapshot            `json:"requests"`
-	Takes           ActionSnapshot            `json:"takes"`
-	Dispositions    ActionSnapshot            `json:"dispositions"`
-	Fragments       ActionSnapshot            `json:"fragments"`
-	FragmentsByKind map[string]ActionSnapshot `json:"fragments_by_kind,omitempty"`
+	Arrivals     ActionSnapshot `json:"arrivals"`
+	Requests     ActionSnapshot `json:"requests"`
+	Takes        ActionSnapshot `json:"takes"`
+	Dispositions ActionSnapshot `json:"dispositions"`
+	Fragments    ActionSnapshot `json:"fragments"`
 
 	Status        string   `json:"status"`
 	FailureKind   string   `json:"failure_kind,omitempty"`
@@ -426,7 +264,7 @@ func fullURL(base, path string) string {
 }
 
 func addHeaders(req *http.Request, cfg Config) {
-	req.Header.Set("User-Agent", "gesso-livebench/0.3")
+	req.Header.Set("User-Agent", "gesso-livebench/0.2")
 	if cfg.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+cfg.Token)
 	}
@@ -702,12 +540,9 @@ func fetchFragment(ctx context.Context, c *http.Client, cfg Config, stats *RunSt
 		return
 	}
 
-	roleStats := stats.fragmentsByKind.forSpec(spec)
-
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL(cfg.BaseURL, path), nil)
 	if err != nil {
 		stats.fragments.netErrors.Add(1)
-		roleStats.netErrors.Add(1)
 		return
 	}
 	addHeaders(req, cfg)
@@ -718,13 +553,10 @@ func fetchFragment(ctx context.Context, c *http.Client, cfg Config, stats *RunSt
 
 	stats.fragments.attempts.Add(1)
 	stats.fragments.addLatency(elapsed)
-	roleStats.attempts.Add(1)
-	roleStats.addLatency(elapsed)
 
 	if err != nil {
 		stats.fragments.netErrors.Add(1)
-		roleStats.netErrors.Add(1)
-		debugf("fragment request error kind=%s path=%s err=%v\n", streamKind(spec), path, err)
+		debugf("fragment request error path=%s err=%v\n", path, err)
 		return
 	}
 	defer res.Body.Close()
@@ -732,27 +564,23 @@ func fetchFragment(ctx context.Context, c *http.Client, cfg Config, stats *RunSt
 	body, readErr := io.ReadAll(io.LimitReader(res.Body, 64*1024))
 	if readErr != nil {
 		stats.fragments.netErrors.Add(1)
-		roleStats.netErrors.Add(1)
-		debugf("fragment read error kind=%s path=%s status=%d err=%v\n", streamKind(spec), path, res.StatusCode, readErr)
+		debugf("fragment read error path=%s status=%d err=%v\n", path, res.StatusCode, readErr)
 		return
 	}
 
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		stats.fragments.httpErrors.Add(1)
-		roleStats.httpErrors.Add(1)
-		debugf("fragment failed kind=%s path=%s status=%d bytes=%d body=%q\n", streamKind(spec), path, res.StatusCode, len(body), previewBody(body))
+		debugf("fragment failed path=%s status=%d bytes=%d body=%q\n", path, res.StatusCode, len(body), previewBody(body))
 		return
 	}
 
 	if len(body) == 0 {
 		stats.fragments.decodeErrs.Add(1)
-		roleStats.decodeErrs.Add(1)
-		debugf("fragment empty body kind=%s path=%s status=%d\n", streamKind(spec), path, res.StatusCode)
+		debugf("fragment empty body path=%s status=%d\n", path, res.StatusCode)
 		return
 	}
 
 	stats.fragments.successes.Add(1)
-	roleStats.successes.Add(1)
 }
 
 func readSSE(ctx context.Context, normal *http.Client, cfg Config, stats *RunStats, spec StreamSpec, body io.Reader, fragWG *sync.WaitGroup, r *rand.Rand) {
@@ -773,7 +601,6 @@ func readSSE(ctx context.Context, normal *http.Client, cfg Config, stats *RunSta
 		if line == "" {
 			if hadEvent {
 				stats.sseEvents.Add(1)
-				stats.sseEventsByKind.add(spec, 1)
 
 				fragWG.Add(1)
 				go func(spec StreamSpec) {
@@ -813,15 +640,11 @@ func signalOpened(opened chan<- bool, ok bool) {
 func openStream(ctx context.Context, streamClient *http.Client, normal *http.Client, cfg Config, stats *RunStats, spec StreamSpec, wg *sync.WaitGroup, fragWG *sync.WaitGroup, salt int64, opened chan<- bool) {
 	defer wg.Done()
 
-	roleStats := stats.connectionsByKind.forSpec(spec)
-
 	stats.connectionsAttempted.Add(1)
-	roleStats.attempted.Add(1)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL(cfg.BaseURL, streamPath(spec)), nil)
 	if err != nil {
 		stats.connectionErrors.Add(1)
-		roleStats.errors.Add(1)
 		signalOpened(opened, false)
 		return
 	}
@@ -832,24 +655,21 @@ func openStream(ctx context.Context, streamClient *http.Client, normal *http.Cli
 	res, err := streamClient.Do(req)
 	if err != nil {
 		stats.connectionErrors.Add(1)
-		roleStats.errors.Add(1)
 		signalOpened(opened, false)
-		debugf("sse connect error kind=%s path=%s err=%v\n", streamKind(spec), streamPath(spec), err)
+		debugf("sse connect error: %v\n", err)
 		return
 	}
 
 	if res.StatusCode != 200 {
 		stats.connectionErrors.Add(1)
-		roleStats.errors.Add(1)
 		msg, _ := io.ReadAll(io.LimitReader(res.Body, 512))
 		res.Body.Close()
 		signalOpened(opened, false)
-		debugf("sse connect failed kind=%s status=%d body=%q\n", streamKind(spec), res.StatusCode, string(msg))
+		debugf("sse connect failed status=%d body=%q\n", res.StatusCode, string(msg))
 		return
 	}
 
 	stats.connectionsOpen.Add(1)
-	roleStats.open.Add(1)
 	signalOpened(opened, true)
 
 	r := newRand(cfg.Seed, salt)
@@ -894,12 +714,10 @@ func postAction(ctx context.Context, c *http.Client, cfg Config, path string, va
 
 	case "rejected":
 		stat.rejections.Add(1)
-		stat.addRejectionReason(out.Reason)
 		return out, false
 
 	default:
 		stat.rejections.Add(1)
-		stat.addRejectionReason("unexpected-status:" + out.Status)
 		return out, false
 	}
 }
@@ -1081,20 +899,17 @@ func run(cfg Config) Summary {
 		ConnectionsAttempted: stats.connectionsAttempted.Load(),
 		ConnectionsOpen:      stats.connectionsOpen.Load(),
 		ConnectionErrors:     stats.connectionErrors.Load(),
-		ConnectionsByKind:    stats.connectionsByKind.snapshot(),
 
 		ExpectedSSEEvents:         expected,
 		ActualSSEEvents:           actual,
-		ActualSSEEventsByKind:     stats.sseEventsByKind.snapshot(),
 		CoalescedOrRelievedEvents: coalescedOrRelieved,
 		EventDeliveryRatio:        ratio(actual, expected),
 
-		Arrivals:        stats.arrivals.snapshot(),
-		Requests:        stats.requests.snapshot(),
-		Takes:           stats.takes.snapshot(),
-		Dispositions:    stats.dispositions.snapshot(),
-		Fragments:       stats.fragments.snapshot(),
-		FragmentsByKind: stats.fragmentsByKind.snapshot(),
+		Arrivals:     stats.arrivals.snapshot(),
+		Requests:     stats.requests.snapshot(),
+		Takes:        stats.takes.snapshot(),
+		Dispositions: stats.dispositions.snapshot(),
+		Fragments:    stats.fragments.snapshot(),
 
 		Status: "OK",
 	}
@@ -1221,20 +1036,8 @@ func writeCSV(path string, s Summary) error {
 		"connections_attempted",
 		"connections_open",
 		"connection_errors",
-		"helper_queue_connections_attempted",
-		"helper_queue_connections_open",
-		"helper_queue_connection_errors",
-		"helper_personal_connections_attempted",
-		"helper_personal_connections_open",
-		"helper_personal_connection_errors",
-		"customer_connections_attempted",
-		"customer_connections_open",
-		"customer_connection_errors",
 		"expected_sse_events",
 		"actual_sse_events",
-		"helper_queue_sse_events",
-		"helper_personal_sse_events",
-		"customer_sse_events",
 		"coalesced_or_relieved_events",
 		"event_delivery_ratio",
 		"arrival_attempts",
@@ -1252,15 +1055,6 @@ func writeCSV(path string, s Summary) error {
 		"fragment_attempts",
 		"fragment_successes",
 		"fragment_errors",
-		"helper_queue_fragment_attempts",
-		"helper_queue_fragment_successes",
-		"helper_queue_fragment_errors",
-		"helper_personal_fragment_attempts",
-		"helper_personal_fragment_successes",
-		"helper_personal_fragment_errors",
-		"customer_fragment_attempts",
-		"customer_fragment_successes",
-		"customer_fragment_errors",
 		"request_p95_ms",
 		"fragment_p95_ms",
 		"status",
@@ -1268,13 +1062,6 @@ func writeCSV(path string, s Summary) error {
 		"failure_reason",
 		"observations",
 	})
-
-	hqConn := s.ConnectionsByKind["helper-queue"]
-	hpConn := s.ConnectionsByKind["helper-personal"]
-	custConn := s.ConnectionsByKind["customer"]
-	hqFrag := s.FragmentsByKind["helper-queue"]
-	hpFrag := s.FragmentsByKind["helper-personal"]
-	custFrag := s.FragmentsByKind["customer"]
 
 	w.Write([]string{
 		s.Mode,
@@ -1285,20 +1072,8 @@ func writeCSV(path string, s Summary) error {
 		strconv.FormatInt(s.ConnectionsAttempted, 10),
 		strconv.FormatInt(s.ConnectionsOpen, 10),
 		strconv.FormatInt(s.ConnectionErrors, 10),
-		strconv.FormatInt(hqConn.Attempted, 10),
-		strconv.FormatInt(hqConn.Open, 10),
-		strconv.FormatInt(hqConn.Errors, 10),
-		strconv.FormatInt(hpConn.Attempted, 10),
-		strconv.FormatInt(hpConn.Open, 10),
-		strconv.FormatInt(hpConn.Errors, 10),
-		strconv.FormatInt(custConn.Attempted, 10),
-		strconv.FormatInt(custConn.Open, 10),
-		strconv.FormatInt(custConn.Errors, 10),
 		strconv.FormatInt(s.ExpectedSSEEvents, 10),
 		strconv.FormatInt(s.ActualSSEEvents, 10),
-		strconv.FormatInt(s.ActualSSEEventsByKind["helper-queue"], 10),
-		strconv.FormatInt(s.ActualSSEEventsByKind["helper-personal"], 10),
-		strconv.FormatInt(s.ActualSSEEventsByKind["customer"], 10),
 		strconv.FormatInt(s.CoalescedOrRelievedEvents, 10),
 		fmt.Sprintf("%.6f", s.EventDeliveryRatio),
 
@@ -1320,16 +1095,7 @@ func writeCSV(path string, s Summary) error {
 
 		strconv.FormatInt(s.Fragments.Attempts, 10),
 		strconv.FormatInt(s.Fragments.Successes, 10),
-		strconv.FormatInt(actionErrors(s.Fragments), 10),
-		strconv.FormatInt(hqFrag.Attempts, 10),
-		strconv.FormatInt(hqFrag.Successes, 10),
-		strconv.FormatInt(actionErrors(hqFrag), 10),
-		strconv.FormatInt(hpFrag.Attempts, 10),
-		strconv.FormatInt(hpFrag.Successes, 10),
-		strconv.FormatInt(actionErrors(hpFrag), 10),
-		strconv.FormatInt(custFrag.Attempts, 10),
-		strconv.FormatInt(custFrag.Successes, 10),
-		strconv.FormatInt(actionErrors(custFrag), 10),
+		strconv.FormatInt(s.Fragments.HTTPErrors+s.Fragments.NetErrors+s.Fragments.DecodeErrs, 10),
 
 		fmt.Sprintf("%.2f", s.Requests.P95MS),
 		fmt.Sprintf("%.2f", s.Fragments.P95MS),
@@ -1387,14 +1153,6 @@ func copyLatest(root, outDir string) error {
 	return nil
 }
 
-func actionErrors(s ActionSnapshot) int64 {
-	return s.HTTPErrors + s.NetErrors + s.DecodeErrs
-}
-
-func orderedStreamKinds() []string {
-	return []string{"helper-queue", "helper-personal", "customer", "unknown"}
-}
-
 func printSummary(s Summary) {
 	fmt.Println()
 	fmt.Println("Livebench Summary")
@@ -1408,20 +1166,9 @@ func printSummary(s Summary) {
 	fmt.Printf("%-34s %d\n", "SSE connections attempted", s.ConnectionsAttempted)
 	fmt.Printf("%-34s %d\n", "SSE connections open", s.ConnectionsOpen)
 	fmt.Printf("%-34s %d\n", "Connection errors", s.ConnectionErrors)
-	for _, kind := range orderedStreamKinds() {
-		conn, ok := s.ConnectionsByKind[kind]
-		if ok && (conn.Attempted > 0 || conn.Open > 0 || conn.Errors > 0) {
-			fmt.Printf("%-34s %d / %d / %d\n", "Connections "+kind+" open/attempt/errors", conn.Open, conn.Attempted, conn.Errors)
-		}
-	}
 
 	fmt.Printf("%-34s %d\n", "Expected SSE events", s.ExpectedSSEEvents)
 	fmt.Printf("%-34s %d\n", "Actual SSE events", s.ActualSSEEvents)
-	for _, kind := range orderedStreamKinds() {
-		if n := s.ActualSSEEventsByKind[kind]; n > 0 {
-			fmt.Printf("%-34s %d\n", "Actual SSE events "+kind, n)
-		}
-	}
 	fmt.Printf("%-34s %.2f\n", "Event delivery ratio", s.EventDeliveryRatio)
 	fmt.Printf("%-34s %d\n", "Coalesced/relieved events", s.CoalescedOrRelievedEvents)
 
@@ -1448,13 +1195,7 @@ func printSummary(s Summary) {
 	fmt.Printf("%-34s %d / %d / %d\n", "Fragments ok/attempts/errors",
 		s.Fragments.Successes,
 		s.Fragments.Attempts,
-		actionErrors(s.Fragments))
-	for _, kind := range orderedStreamKinds() {
-		frag, ok := s.FragmentsByKind[kind]
-		if ok && (frag.Attempts > 0 || frag.Successes > 0 || actionErrors(frag) > 0) {
-			fmt.Printf("%-34s %d / %d / %d\n", "Fragments "+kind+" ok/attempts/errors", frag.Successes, frag.Attempts, actionErrors(frag))
-		}
-	}
+		s.Fragments.HTTPErrors+s.Fragments.NetErrors+s.Fragments.DecodeErrs)
 
 	fmt.Printf("%-34s %.2f ms\n", "Request p95", s.Requests.P95MS)
 	fmt.Printf("%-34s %.2f ms\n", "Take p95", s.Takes.P95MS)
